@@ -1,0 +1,455 @@
+name: Build OpenWrt (No IPv6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Device model"
+        required: true
+        type: choice
+        default: r5s
+        options:
+          - r5s
+          - mt3600be
+
+      openwrt_version:
+        description: "OpenWrt ImageBuilder version"
+        required: true
+        type: choice
+        default: "25.12.5"
+        options:
+          - "25.12.5"
+          - "SNAPSHOT"
+          - "custom"
+
+      custom_version:
+        description: "Custom ImageBuilder version (only used when version = custom, e.g. 24.10.5)"
+        required: false
+        default: ""
+
+      firmware_version:
+        description: "Custom firmware version"
+        required: true
+        default: "1.0.0"
+
+      lan_ip:
+        description: "LAN IP address"
+        required: true
+        default: "192.168.88.1"
+
+      hostname:
+        description: "Hostname (empty = device name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openwrt-noipv6-${{ inputs.device }}-${{ inputs.openwrt_version }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  INPUT_DEVICE: ${{ inputs.device }}
+  INPUT_OPENWRT_VERSION: ${{ inputs.openwrt_version }}
+  INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+  INPUT_FIRMWARE_VERSION: ${{ inputs.firmware_version }}
+  INPUT_LAN_IP: ${{ inputs.lan_ip }}
+  INPUT_HOSTNAME: ${{ inputs.hostname }}
+
+  # IPv6 userspace packages removed from the image.
+  # Note: the kernel IPv6 stack is built-in (CONFIG_IPV6=y) in official
+  # OpenWrt kernels and cannot be removed via ImageBuilder; it is disabled
+  # at runtime through sysctl + netifd/uci settings instead.
+  NO_IPV6_PACKAGES: >-
+    -odhcp6c
+    -odhcpd-ipv6only
+    -odhcpd
+
+jobs:
+  build:
+    name: Build ${{ inputs.device }} ${{ inputs.openwrt_version }} (no IPv6)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # Resolve device / version
+      # --------------------------------------------------
+
+      - name: Resolve build parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "${INPUT_DEVICE}" in
+            r5s)
+              TARGET=rockchip
+              SUBTARGET=armv8
+              PROFILE=friendlyarm_nanopi-r5s
+              DEVICE_NAME='NanoPi R5S'
+              INIT_SCRIPT=99-r5s-init
+              NEED_FRP=0
+              ;;
+            mt3600be)
+              TARGET=mediatek
+              SUBTARGET=filogic
+              PROFILE=glinet_gl-mt3600be
+              DEVICE_NAME='GL.iNet GL-MT3600BE'
+              INIT_SCRIPT=99-custom-init
+              NEED_FRP=1
+              ;;
+            *)
+              echo "ERROR: unsupported device: ${INPUT_DEVICE}"
+              exit 1
+              ;;
+          esac
+
+          if [ "${INPUT_OPENWRT_VERSION}" = "custom" ]; then
+            OPENWRT_VERSION="${INPUT_CUSTOM_VERSION}"
+          else
+            OPENWRT_VERSION="${INPUT_OPENWRT_VERSION}"
+          fi
+
+          if ! printf '%s' "${OPENWRT_VERSION}" \
+            | grep -Eq '^([0-9]+\.[0-9]+(\.[0-9]+|-SNAPSHOT)?|SNAPSHOT)$'; then
+            echo "ERROR: invalid OpenWrt version: '${OPENWRT_VERSION}'"
+            exit 1
+          fi
+
+          if ! printf '%s' "${INPUT_LAN_IP}" \
+            | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+            echo "ERROR: invalid LAN IP: '${INPUT_LAN_IP}'"
+            exit 1
+          fi
+
+          HOSTNAME="${INPUT_HOSTNAME:-${INPUT_DEVICE}}"
+          if ! printf '%s' "${HOSTNAME}" | grep -Eq '^[A-Za-z0-9-]{1,63}$'; then
+            echo "ERROR: invalid hostname: '${HOSTNAME}'"
+            exit 1
+          fi
+
+          if ! printf '%s' "${INPUT_FIRMWARE_VERSION}" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "ERROR: invalid firmware version: '${INPUT_FIRMWARE_VERSION}'"
+            exit 1
+          fi
+
+          DEVICE_DIR="devices/${INPUT_DEVICE}"
+
+          {
+            echo "TARGET=${TARGET}"
+            echo "SUBTARGET=${SUBTARGET}"
+            echo "PROFILE=${PROFILE}"
+            echo "DEVICE_NAME=${DEVICE_NAME}"
+            echo "INIT_SCRIPT=${INIT_SCRIPT}"
+            echo "NEED_FRP=${NEED_FRP}"
+            echo "OPENWRT_VERSION=${OPENWRT_VERSION}"
+            echo "HOSTNAME=${HOSTNAME}"
+            echo "DEVICE_DIR=${DEVICE_DIR}"
+            echo "STAGE_DIR=${GITHUB_WORKSPACE}/stage"
+            echo "IMAGE=openwrt/imagebuilder:${TARGET}-${SUBTARGET}-${OPENWRT_VERSION}"
+          } >> "${GITHUB_ENV}"
+
+          echo "DEVICE:   ${INPUT_DEVICE} (${DEVICE_NAME})"
+          echo "VERSION:  ${OPENWRT_VERSION}"
+          echo "TARGET:   ${TARGET}/${SUBTARGET}"
+          echo "PROFILE:  ${PROFILE}"
+          echo "HOSTNAME: ${HOSTNAME}"
+          echo "LAN_IP:   ${INPUT_LAN_IP}"
+
+      - name: Validate device directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -d "${DEVICE_DIR}"
+          test -f "${DEVICE_DIR}/build.sh"
+          test -f "${DEVICE_DIR}/packages.txt"
+          test -f "${DEVICE_DIR}/files/etc/uci-defaults/${INIT_SCRIPT}"
+          test -f "${DEVICE_DIR}/files/etc/sysctl.d/99-disable-ipv6.conf"
+          test -f "${DEVICE_DIR}/files/etc/hotplug.d/iface/99-disable-ipv6"
+
+          if [ "${NEED_FRP}" = "1" ]; then
+            test -f "${DEVICE_DIR}/frpc.template"
+          fi
+
+      # --------------------------------------------------
+      # Stage device files (repo files are left untouched)
+      # --------------------------------------------------
+
+      - name: Prepare staged device and rootfs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}"
+          cp -a "${DEVICE_DIR}/." "${STAGE_DIR}/"
+
+          FILES="${STAGE_DIR}/files"
+
+          # ---- Package list: device packages + IPv6 removals ----
+          {
+            cat "${DEVICE_DIR}/packages.txt"
+            echo
+            echo "# --- No-IPv6 build: remove IPv6 userspace packages ---"
+            for p in ${NO_IPV6_PACKAGES}; do
+              echo "$p"
+            done
+          } > "${STAGE_DIR}/packages.txt"
+
+          # ---- Extra no-IPv6 first-boot config ----
+          cat > "${FILES}/etc/uci-defaults/98-no-ipv6" <<'EOF'
+          #!/bin/sh
+          # No-IPv6 firmware: disable IPv6 at netifd / dhcp level.
+
+          uci -q delete network.wan6
+          uci -q delete network.globals.ula_prefix
+
+          for iface in lan wan; do
+              if uci -q get "network.${iface}" >/dev/null; then
+                  uci -q set "network.${iface}.ipv6=0"
+                  uci -q set "network.${iface}.delegate=0"
+                  uci -q delete "network.${iface}.ip6assign"
+              fi
+          done
+
+          for s in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=device$/\1/p"); do
+              uci -q set "network.${s}.ipv6=0"
+          done
+
+          if uci -q get dhcp.lan >/dev/null; then
+              uci -q set dhcp.lan.ra='disabled'
+              uci -q set dhcp.lan.dhcpv6='disabled'
+              uci -q set dhcp.lan.ndp='disabled'
+              uci -q delete dhcp.lan.ra_slaac
+              uci -q delete dhcp.lan.ra_flags
+          fi
+
+          # dnsmasq: do not hand out AAAA records
+          uci -q set dhcp.@dnsmasq[0].filter_aaaa='1'
+
+          uci commit network
+          uci commit dhcp
+
+          exit 0
+          EOF
+          chmod 0755 \
+            "${STAGE_DIR}/build.sh" \
+            "${FILES}/etc/uci-defaults/98-no-ipv6" \
+            "${FILES}/etc/uci-defaults/${INIT_SCRIPT}" \
+            "${FILES}/etc/hotplug.d/iface/99-disable-ipv6"
+
+          cat > "${FILES}/etc/custom-build.conf" <<EOF
+          LAN_IP='${INPUT_LAN_IP}'
+          HOSTNAME='${HOSTNAME}'
+          TIMEZONE='CST-8'
+          ZONENAME='Asia/Shanghai'
+          EOF
+
+          cat > "${FILES}/etc/build-info" <<EOF
+          DEVICE='${DEVICE_NAME}'
+          FIRMWARE_VERSION='${INPUT_FIRMWARE_VERSION}'
+          OPENWRT_VERSION='${OPENWRT_VERSION}'
+          TARGET='${TARGET}/${SUBTARGET}'
+          PROFILE='${PROFILE}'
+          IPV6='disabled'
+          LAN_IP='${INPUT_LAN_IP}'
+          HOSTNAME='${HOSTNAME}'
+          BUILD_TIME='$(date -u +%Y-%m-%dT%H:%M:%SZ)'
+          GIT_COMMIT='${GITHUB_SHA}'
+          EOF
+
+          echo "=== packages.txt ==="
+          cat "${STAGE_DIR}/packages.txt"
+          echo
+          echo "=== 98-no-ipv6 ==="
+          cat "${FILES}/etc/uci-defaults/98-no-ipv6"
+          echo
+          echo "=== build-info ==="
+          cat "${FILES}/etc/build-info"
+
+      - name: Prepare FRP configuration
+        if: env.NEED_FRP == '1'
+        shell: bash
+        env:
+          FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
+          FRP_SERVER_ADDR: ${{ vars.FRP_SERVER_ADDR }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${FRP_TOKEN:-}" ]; then
+            echo "ERROR: FRP_TOKEN is empty"
+            exit 1
+          fi
+
+          if [ -z "${FRP_SERVER_ADDR:-}" ]; then
+            echo "ERROR: FRP_SERVER_ADDR is empty"
+            exit 1
+          fi
+
+          mkdir -p "${STAGE_DIR}/files/etc/config"
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          stage = Path(os.environ["STAGE_DIR"])
+          content = (stage / "frpc.template").read_text()
+          content = content.replace("__FRP_SERVER_ADDR__", os.environ["FRP_SERVER_ADDR"])
+          content = content.replace("__FRP_TOKEN__", os.environ["FRP_TOKEN"])
+          (stage / "files/etc/config/frpc").write_text(content)
+          PY
+
+          if grep -q '__FRP_' "${STAGE_DIR}/files/etc/config/frpc"; then
+            echo "ERROR: unresolved FRP template variable"
+            exit 1
+          fi
+
+          grep -q "option server_addr" "${STAGE_DIR}/files/etc/config/frpc"
+          grep -q "option token" "${STAGE_DIR}/files/etc/config/frpc"
+
+          chmod 0644 "${STAGE_DIR}/files/etc/config/frpc"
+
+          echo "FRP configuration prepared"
+
+      # --------------------------------------------------
+      # Build
+      # --------------------------------------------------
+
+      - name: Prepare build directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin dl dist
+          chmod 0777 bin dl
+
+      - name: Pull OpenWrt ImageBuilder
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "IMAGE: ${IMAGE}"
+          docker pull "${IMAGE}"
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            -e PROFILE="${PROFILE}" \
+            -e PACKAGE_FILE="/custom-device/packages.txt" \
+            -e EXTRA_IMAGE_NAME="${INPUT_DEVICE}-noipv6-${INPUT_FIRMWARE_VERSION}" \
+            -v "${GITHUB_WORKSPACE}/bin:/builder/bin" \
+            -v "${GITHUB_WORKSPACE}/dl:/builder/dl" \
+            -v "${STAGE_DIR}/files:/custom-files:ro" \
+            -v "${STAGE_DIR}:/custom-device:ro" \
+            "${IMAGE}" \
+            sh /custom-device/build.sh
+
+      # --------------------------------------------------
+      # Collect & verify
+      # --------------------------------------------------
+
+      - name: Collect firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf dist/*
+
+          TARGET_DIR="bin/targets/${TARGET}/${SUBTARGET}"
+
+          if [ ! -d "${TARGET_DIR}" ]; then
+            echo "ERROR: target directory not found: ${TARGET_DIR}"
+            exit 1
+          fi
+
+          echo "=== Generated files ==="
+          find "${TARGET_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort
+
+          case "${INPUT_DEVICE}" in
+            r5s)
+              find "${TARGET_DIR}" -maxdepth 1 -type f \
+                \( \
+                  -name "*${PROFILE}*squashfs*.img.gz" \
+                  -o -name "*${PROFILE}*.manifest" \
+                  -o -name "*.buildinfo" \
+                  -o -name "profiles.json" \
+                  -o -name "sha256sums" \
+                \) \
+                -exec cp -v {} dist/ \;
+              ;;
+            mt3600be)
+              find "${TARGET_DIR}" -maxdepth 1 -type f \
+                \( \
+                  -name "*gl-mt3600be*.bin" \
+                  -o -name "*gl-mt3600be*.itb" \
+                  -o -name "*gl-mt3600be*.manifest" \
+                  -o -name "*.buildinfo" \
+                  -o -name "profiles.json" \
+                  -o -name "sha256sums" \
+                \) \
+                -exec cp -v {} dist/ \;
+              ;;
+          esac
+
+          cp "${STAGE_DIR}/files/etc/build-info" dist/build-info.txt
+
+      - name: Verify firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "${INPUT_DEVICE}" in
+            r5s)      PATTERN="*${PROFILE}*squashfs*sysupgrade*.img.gz" ;;
+            mt3600be) PATTERN="*gl-mt3600be*sysupgrade*.bin" ;;
+          esac
+
+          if ! find dist -maxdepth 1 -type f -name "${PATTERN}" | grep -q .; then
+            echo "ERROR: sysupgrade firmware not found (${PATTERN})"
+            find dist -maxdepth 1 -type f -printf '%f\n'
+            exit 1
+          fi
+
+          MANIFEST="$(find dist -maxdepth 1 -type f -name '*.manifest' | head -n1)"
+          if [ -z "${MANIFEST}" ]; then
+            echo "ERROR: manifest not found"
+            exit 1
+          fi
+
+          echo "=== IPv6 package check (${MANIFEST}) ==="
+          if grep -E '^(odhcp6c|odhcpd|odhcpd-ipv6only)[[:space:]]' "${MANIFEST}"; then
+            echo "ERROR: IPv6 packages still present in firmware"
+            exit 1
+          fi
+
+          echo "Firmware verified: no IPv6 userspace packages."
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum \
+            > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Show artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${DEVICE_NAME} (no IPv6) ${OPENWRT_VERSION} build completed"
+          ls -lah dist/
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ inputs.device }}-noipv6-${{ env.OPENWRT_VERSION }}-${{ inputs.firmware_version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
